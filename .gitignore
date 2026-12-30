@@ -1,0 +1,7 @@
+__pycache__/
+*.tmp
+.lock
+/editor-queue/config.json
+/editor-queue/queue.json
+/editor-queue/nudge.json
+/editor-queue/log.jsonl
