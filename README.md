@@ -28,7 +28,7 @@ no real use yet. Reports are welcome.
 You need Python 3.9 or newer. Nothing else.
 
 ```
-git clone <this repository>
+git clone https://github.com/berlinbra/EditorQueue.git
 python EditorQueue/install.py path/to/your/game --rules
 ```
 
