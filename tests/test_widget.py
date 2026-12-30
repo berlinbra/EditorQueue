@@ -87,6 +87,42 @@ class WidgetTests(unittest.TestCase):
             app.open_activity()
             app.rebuild()
 
+    def test_pause(self):
+        with patch.object(App, "place", lambda a: a.root.withdraw()), \
+             patch.object(App, "poll", lambda a: None), \
+             patch.object(App, "show_in_taskbar", lambda a: None), \
+             patch.object(widget["Sessions"], "run", lambda s: None):
+            app = App()
+            self.addCleanup(app.root.destroy)
+            co, q = widget["co"], sample()
+            for m in q["messages"]:
+                m["id"] = 0
+            app.data = q
+            app.rebuild()
+            self.assertIsNone(app.pause_state())
+            self.assertEqual(app.pause_word["text"], "Pause")
+            co.pause(q, "stop", q["holder"]["since"])
+            self.assertEqual(app.pause_state(), [0, "Host", "waiting"])
+            q["paused"]["at"] = "2020-01-01 00:00:00"
+            self.assertEqual(app.pause_state()[2], "unseen")
+            q["holder"]["told"] = q["paused"]["at"]
+            app.rebuild()
+            app.update_clock()
+            self.assertEqual(app.pause_state()[2], "told")
+            self.assertEqual((app.pause_word["text"], app.clock[2]["text"]), ("Resume", "Paused"))
+            self.assertEqual(len(view(q)["direct"]), 1)         # the pause note is not a message between sessions
+            sent = []
+            app.run_queue, app.read_queue = lambda c: sent.append(c), lambda: None
+            app.pause_click()
+            q.pop("paused")
+            app.pause_click()
+            self.assertEqual(sent, ["resume", "pause"])
+            q["holder"] = None
+            app.data = q
+            q["paused"] = dict(at=time.strftime("%Y-%m-%d %H:%M:%S"), seq=0)
+            app.rebuild()
+            self.assertEqual(app.pause_state(), [0, "", ""])
+
 
 class HiddenWindow(widget["tk"].Toplevel):
     def __init__(self, parent):

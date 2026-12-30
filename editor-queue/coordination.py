@@ -108,12 +108,51 @@ def advisories(q, name=None):
 
 
 
+OWNER = "Owner"       # the sender of the pause and resume notes
+
+
+def on_hold(q, e):
+    """The owner's pause stops the editor and exclusive turns. A worker job on a copy goes on."""
+    return bool(q.get("paused")) and mode(e) != "worker"
+
+
+def told(q, h):
+    """True when the pause note reached the holder's session: its watch or its check took it."""
+    p = q["paused"]
+    return h.get("told") == p["at"] or (h["since"] <= p["at"] and h.get("seen", 0) >= p["seq"])
+
+
+def used(q, h, age):
+    """The minutes of a turn without the owner's pauses."""
+    minutes = age(h["since"]) - h.get("paused_minutes", 0)
+    if on_hold(q, h):
+        minutes -= min(age(h["since"]), age(q["paused"]["at"]))
+    return max(0, minutes)
+
+
+def pause(q, note, now):
+    q["paused"] = dict(at=now)
+    for h in active(q):
+        if on_hold(q, h):
+            post(q, OWNER, h["name"], note, now)
+    q["paused"]["seq"] = q.get("sequence", 0)
+
+
+def resume(q, note, now, age):
+    for h in active(q):
+        if on_hold(q, h):
+            h["paused_minutes"] = round(h.get("paused_minutes", 0) + min(age(h["since"]), age(q["paused"]["at"])), 2)
+            post(q, OWNER, h["name"], note, now)
+    del q["paused"]
+
+
 def eligible(q, ticket):
     earlier = active(q)
     for e in q["line"]:
         if e.get("ticket") == ticket:
-            return all(compatible(e, other) for other in earlier)
-        earlier.append(e)
+            return not on_hold(q, e) and all(compatible(e, other) for other in earlier)
+        if not on_hold(q, e):       # in a pause a worker may pass the turns that cannot start
+            earlier.append(e)
     return False
 
 
@@ -142,7 +181,7 @@ def estimates(q, age):
         start = max(free[k] for k in keys)
         duration = e["minutes"]
         if "since" in e:
-            duration = max(0, duration - age(e["since"]))
+            duration = max(0, duration - used(q, e, age))
         else:
             result[e["name"]] = start
         for k in keys:
@@ -150,11 +189,11 @@ def estimates(q, age):
     return result
 
 
-def warnings(e, age):
+def warnings(q, e, age):
     if "joined" in e and "pulse" in e and age(e["pulse"]) > 3:
         yield "waiter silent >3 min, verify status"
     if "since" in e:
-        if age(e["since"]) > e["minutes"]:
+        if used(q, e, age) > e["minutes"]:
             yield "over estimate"
         if "pulse" in e and age(e["pulse"]) > 3:
             yield "watch silent >3 min, verify status"

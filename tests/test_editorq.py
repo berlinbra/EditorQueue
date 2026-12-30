@@ -35,6 +35,12 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(r.returncode == 0, ok, (args, r.stdout, r.stderr))
         return r.stdout + r.stderr
 
+    def start(self, *args):
+        child = subprocess.Popen(self.cmd + list(args), env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        return child
+
     def data(self):
         return json.loads((self.dir / "queue.json").read_text())
 
@@ -272,7 +278,70 @@ class QueueTests(unittest.TestCase):
             dict(mode="editor", name="e", minutes=4), dict(name="both", minutes=5),
             dict(name="w", mode="worker", minutes=2)])
         self.assertEqual(co.estimates(q, lambda _: 2), {"e": 0, "both": 8, "w": 13})
-        self.assertTrue(list(co.warnings(dict(joined="now", pulse="old"), lambda _: 4)))
+        self.assertTrue(list(co.warnings(q, dict(joined="now", pulse="old"), lambda _: 4)))
+
+    def test_pause_keeps_the_turn(self):
+        self.take("host", "editor")
+        self.take("copy", "worker")
+        watch = self.start("watch", "host")
+        self.assertIn("paused", self.call("pause"))
+        self.assertIn("already", self.call("pause"))
+        self.assertIn("PAUSED", watch.communicate(timeout=6)[0])
+        q = self.data()
+        self.assertTrue(co.told(q, q["holder"]))
+        self.assertNotIn("told", q["companion"])
+        self.assertIn("PAUSED", self.call("check", "host", ok=False))
+        self.call("check", "copy", "--worker")
+        self.assertIn("PAUSED", self.call("show"))
+        self.assertEqual(self.data()["holder"]["name"], "host")
+        watch = self.start("watch", "host")
+        time.sleep(1.5)
+        self.assertIsNone(watch.poll())
+        self.call("resume")
+        self.assertIn("RESUMED", watch.communicate(timeout=6)[0])
+        self.call("check", "host")
+        self.assertNotIn("PAUSED", self.call("show").split("#")[0])
+        self.call("done", "host")
+        self.call("done", "copy")
+
+    def test_pause_without_a_watch(self):
+        self.take("host", "editor")
+        self.call("pause")
+        q = self.data()
+        self.assertFalse(co.told(q, q["holder"]))
+        self.call("check", "host", ok=False)
+        q = self.data()
+        self.assertTrue(co.told(q, q["holder"]))
+        self.call("done", "host")
+        self.assertIsNone(self.data()["holder"])
+
+    def test_pause_holds_the_line(self):
+        self.call("pause")
+        waiter = self.start("acquire", "next", "5", "test", "2")       # may wait 2 seconds
+        time.sleep(3.5)                                                # the pause does not use them up
+        self.assertIsNone(waiter.poll())
+        self.assertIsNone(self.data()["holder"])
+        self.call("join", "hand", "5", "test")
+        self.call("take", "hand", ok=False)
+        self.call("skip", "next", ok=False)
+        self.assertIn("WORKER TURN", self.take("copy", "worker"))      # passes the turns that cannot start
+        self.call("done", "copy")
+        self.call("resume")
+        text = waiter.communicate(timeout=6)[0]
+        self.assertEqual([text.count(w) for w in ("Your place is kept", "RESUMED", "YOUR TURN")], [1, 1, 1])
+        self.call("done", "next")
+
+    def test_paused_time_does_not_count(self):
+        ages = dict(start=30, pause=10)
+        q = dict(holder=dict(name="host", since="start", minutes=25, mode="editor"), line=[])
+        self.assertIn("over estimate", co.warnings(q, q["holder"], ages.get))
+        co.pause(q, "stop", "pause")
+        self.assertEqual(co.used(q, q["holder"], ages.get), 20)
+        self.assertFalse(list(co.warnings(q, q["holder"], ages.get)))
+        co.resume(q, "go", "now", ages.get)
+        self.assertEqual(co.used(q, q["holder"], ages.get), 20)
+        self.assertNotIn("paused", q)
+        self.assertEqual([m["text"] for m in co.inbox(q, "host")], ["stop", "go"])
 
 
 if __name__ == "__main__":

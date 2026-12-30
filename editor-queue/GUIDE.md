@@ -43,6 +43,21 @@ Release before you wait for the owner and before the session ends. A Nudge asks 
 A watch and a waiting `acquire` give a sign of life every minute. After three silent minutes `show` prints a warning.
 The warning is about a process, not about the session: check what is really happening before you recover a turn.
 
+## The owner's pause
+The owner can press **Pause** in the queue window to use the editor without interruption. A pause is
+an instruction from the owner to every session, whoever holds the turn.
+
+- On **PAUSED**, let the call that runs now finish. Then do not touch the editor or the shared files,
+  not even to read editor state, take a picture or stop a run. The owner may be using it.
+- You keep your turn or your place, and the paused time does not count. Do not release just to
+  obey the pause. If your work is finished and the editor is clean, `done` is fine.
+- `check` fails and nobody can take an editor or exclusive turn. `acquire` keeps waiting and its
+  time limit stands still. Worker jobs on copies, code outside the shared files and all other
+  work go on.
+- Start `watch` again after the PAUSED note. It wakes you with **RESUMED**. Then run `check` and
+  look at the real scene, running game and files first: the owner may have changed them.
+- Only the owner pauses and resumes, with the button. Never run `q resume` to get your turn back.
+
 ## While you wait
 
 Keep `acquire` running where you can see it, and do other work that needs no turn. It takes the turn as soon as it can,

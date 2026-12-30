@@ -25,6 +25,7 @@ Run it as: python .editor-queue/editorq.py COMMAND
     owner NAME "THE OWNER'S WORDS"            only the owner (the person who runs the sessions) may move a session
                                               to the front
     nudge                                     the owner asks the holder to hand back (the window's Nudge button)
+    pause | resume                            the owner keeps the editor for a while (the window's Pause button)
     instructions                              show the version of the rules
     engine                                    show the engine, the editor and the shared files of this project
 
@@ -41,6 +42,13 @@ LOCK = os.path.join(HERE, ".lock")
 NUDGE = os.path.join(HERE, "nudge.json")
 WATCH_HOURS = 4
 PLAIN_MAX = 200      # a guard against a whole paragraph; the window wraps a normal sentence
+
+
+TOUCH = "%s or the shared files (%s)" % (EDITOR, SHARED)
+PAUSED = ("PAUSED by the owner. Finish the call that runs now, then do not touch " + TOUCH + ". Keep your turn. Leave a "
+          "running game as it is. Do other work, and keep a watch running: it wakes you on resume.")
+RESUMED = ("RESUMED by the owner. You may continue. Run check first, and look at the real state of the editor: "
+           "the owner may have changed the scene, the running game or files.")
 
 
 def clean_plain(text):
@@ -200,19 +208,22 @@ def suggest(q, name=None, seen=None):
 
 
 def show(q):
+    if q.get("paused"):
+        print("PAUSED by the owner since %s (%.0f min). Do not touch %s. Worker jobs and other work may continue." %
+              (q["paused"]["at"][11:16], mins_since(q["paused"]["at"]), TOUCH))
     if not q["holder"]:
         print("EDITOR FREE" + (" - check the line" if q["line"] else " - nobody waits"))
     for h in co.active(q):
         print("%s HELD by %s (%.1f of %d min, %s%s): %s" % (
-            "EDITOR" if co.mode(h) == "exclusive" else co.mode(h).upper(), h["name"], mins_since(h["since"]), h["minutes"],
-            co.mode(h), "".join(", " + w for w in co.warnings(h, mins_since)), h["what"]))
+            "EDITOR" if co.mode(h) == "exclusive" else co.mode(h).upper(), h["name"], co.used(q, h, mins_since), h["minutes"],
+            co.mode(h), "".join(", " + w for w in co.warnings(q, h, mins_since)), h["what"]))
         if h.get("plain"):
             print("  " + h["plain"])
     waits = co.estimates(q, mins_since)
     for i, e in enumerate(q["line"], 1):
         print("  %d. %s [%s, %d min, waiting %.0f min, ETA ~%.0f min]: %s" %
               (i, e["name"], co.mode(e), e["minutes"], mins_since(e["joined"]), waits[e["name"]], e["what"]))
-        for warning in co.warnings(e, mins_since):
+        for warning in co.warnings(q, e, mins_since):
             print("     " + warning)
     for line in co.board(q):
         print("  " + line)
@@ -226,12 +237,46 @@ def monitor(name, turn):
         if not h or h.get("turn") != turn:
             return
         h["pulse"] = now()
+        if co.on_hold(q, h):
+            h["told"] = q["paused"]["at"]
         notices = co.inbox(q, name, h.get("seen", 0))
         h["seen"] = q.get("sequence", 0)
         write_json(QUEUE, q)
         return notices
     finally:
         unlock()
+
+
+def pause(on):
+    """The owner's Pause button. Sessions keep their turns and places, and stay out of the editor until resume."""
+    lock()
+    try:
+        q = load()
+        if bool(q.get("paused")) == on:
+            print("already paused" if on else "not paused")
+            return
+        if on:
+            co.pause(q, PAUSED, now())
+        else:
+            co.resume(q, RESUMED, now(), mins_since)
+        save(q, "pause" if on else "resume")
+        print("paused" if on else "resumed")
+    finally:
+        unlock()
+
+
+def refuse_paused(name):
+    """End the check of a paused turn, and note for the owner's window that this session knows."""
+    lock()
+    try:
+        fresh = load()
+        h = co.held(fresh, name)
+        if h and co.on_hold(fresh, h):
+            h["told"] = fresh["paused"]["at"]
+            write_json(QUEUE, fresh)
+    finally:
+        unlock()
+    raise SystemExit(PAUSED)
 
 
 def same_turn(n, h):
@@ -314,9 +359,16 @@ def acquire(name, minutes, what, seconds, mode="exclusive"):
         hints = set()
         wait_hint_shown = False
         next_ping = time.monotonic() + 60
+        paused = False
         sys.stdout.flush()
         while time.monotonic() < deadline:
             q = load()
+            hold = co.on_hold(q, dict(mode=mode))
+            loop_start = time.monotonic()
+            if hold != paused:
+                paused = hold
+                print("PAUSED by the owner. Your place is kept. Do other work that does not touch " + TOUCH + "."
+                      if hold else "RESUMED by the owner. The line moves again.", flush=True)
             if not any(e.get("ticket") == ticket for e in q["line"]):
                 raise SystemExit("This request is no longer queued. Check show before retrying.")
             updates.poll()
@@ -348,7 +400,9 @@ def acquire(name, minutes, what, seconds, mode="exclusive"):
                 print("Waiting for shared access. Continue useful independent work in scope if available. "
                       "Monitor this command: it takes the turn automatically. If you cannot switch "
                       "promptly, defer acquiring until ready.", flush=True)
-            time.sleep(min(2, max(0, deadline - time.monotonic())))
+            time.sleep(2 if paused else min(2, max(0, deadline - time.monotonic())))
+            if paused:                              # a pause does not use up the time that this request may wait
+                deadline += time.monotonic() - loop_start
         raise SystemExit("Timed out waiting. No editor permission.")
     except BaseException:
         # On timeout or Ctrl+C remove only this request. Never clear a holder.
@@ -382,6 +436,9 @@ def main(a, ticket=None, mode="exclusive"):
     if a[0] == "nudge":
         nudge()
         return
+    if a[0] in ("pause", "resume"):
+        pause(a[0] == "pause")
+        return
     if a[0] == "watch":
         if len(a) < 2 or not a[1]:
             raise SystemExit("give your session name")
@@ -409,6 +466,8 @@ def main(a, ticket=None, mode="exclusive"):
         worker = a[2:] == ["--worker"]
         if a[2:] not in ([], ["--worker"]) or not holder or (co.mode(holder) == "worker") != worker:
             raise SystemExit("NOT YOURS or wrong resource. Stop.")
+        if co.on_hold(q, holder):
+            refuse_paused(name)
         print(("WORKER " if worker else "") + "HELD: " + name)
         suggest(q, name)
         for m in co.inbox(q, name, holder.get("seen", q.get("sequence", 0))):
@@ -447,6 +506,8 @@ def main(a, ticket=None, mode="exclusive"):
                     return False
                 index = next(i for i, e in enumerate(q["line"]) if e.get("ticket") == ticket)
             else:
+                if q.get("paused"):
+                    raise SystemExit("PAUSED by the owner. Your place is kept. Try again after resume.")
                 if q["holder"] or not names or names[0] != name or co.mode(q["line"][0]) != "exclusive":
                     raise SystemExit("Manual take requires first place and a free editor.")
                 index = 0
@@ -470,7 +531,7 @@ def main(a, ticket=None, mode="exclusive"):
             h = co.held(q, name)
             if not h:
                 raise SystemExit("%s has no reservation" % name)
-            used = mins_since(h["since"])
+            used = co.used(q, h, mins_since)
             co.close_shared(q, h, "Outcome unknown", "Turn ended without a result.", now())
             co.release(q, name)
             note = clean_plain(a[2]) if len(a) > 2 else ""
@@ -502,6 +563,8 @@ def main(a, ticket=None, mode="exclusive"):
             save(q, "leave", name=name)
             print("left the line")
         elif cmd == "skip":
+            if q.get("paused"):
+                raise SystemExit("PAUSED by the owner. Nobody can take a turn now, so nobody is late.")
             if len(q["line"]) < 2 or names[0] != name:
                 raise SystemExit("skip moves the FIRST in line back one place; give its name")
             q["line"][0], q["line"][1] = q["line"][1], q["line"][0]
@@ -538,5 +601,5 @@ if __name__ == "__main__":
         main(args)
         # Print after the normal result, outside the lock. Long-running commands
         # poll inside their loops. Never change Nudge or owner control output.
-        if command not in ("watch", "acquire", "nudge", "skip", "owner", "-h", "--help"):
+        if command not in ("watch", "acquire", "nudge", "pause", "resume", "skip", "owner", "-h", "--help"):
             InstructionNotice(args[1] if len(args) > 1 else "").poll()

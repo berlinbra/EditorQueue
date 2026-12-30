@@ -1,8 +1,8 @@
 """The editor queue window: a small desktop window that shows who holds the game editor and which sessions wait.
 
-It reads queue.json beside this file every 2 seconds and never writes it. Turns go through editorq.py. Its one action
-is the Nudge button: it runs `editorq.py nudge`, and the holder's background `editorq.py watch` hands the note to that
-session. Under the holder's name is its own plain line (`editorq.py doing`). Click Coordination for offers,
+It reads queue.json beside this file every 2 seconds and never writes it. Turns go through editorq.py. The Pause
+button runs `editorq.py pause` and `resume`: all sessions stay out of the editor, and keep their turns and places. The
+Nudge button runs `editorq.py nudge`, and the holder's background `editorq.py watch` hands the note to that session. Under the holder's name is its own plain line (`editorq.py doing`). Click Coordination for offers,
 suggestions, file intentions and recent queue messages.
 
 Below the queue are Continuing and Done: this project's Claude Code sessions that are not in the queue. They come from
@@ -70,6 +70,7 @@ RED_TEXT = "#F09595"
 
 ICON_LIST, ICON_PIN, ICON_UNPIN, ICON_CLOSE = "", "", "", ""
 ICON_BELL, ICON_STOP, ICON_DOT, ICON_RING, ICON_CHECK = "", "", "", "", ""
+ICON_PAUSE, ICON_PLAY = "\ue769", "\ue768"
 ICON_OPEN, ICON_SHUT = "", ""    # chevron down (list open), chevron right (list shut)
 ICON_GO = ""                           # open in window: show this session in the Claude app
 SID_LINKS = (   # a session's id, the app it is in, and that app's own link to it (Windows hands the link over; no mouse)
@@ -502,6 +503,8 @@ def coordination_view(q):
         if not 0 <= mins_since(m["at"]) < 60:
             continue
         a, b = m["sender"], m["target"]
+        if a == co.OWNER:                       # a pause or resume note is not coordination between sessions
+            continue
         if b == "*":
             announcements += 1
         elif m["text"].startswith("Possible overlap on "):
@@ -547,6 +550,7 @@ class App:
         self.f_icon = tkfont.Font(family="Segoe MDL2 Assets", size=8)
         self.f_dot = tkfont.Font(family="Segoe MDL2 Assets", size=6)
         self.f_head = tkfont.Font(family="Segoe UI Semibold", size=8)
+        self.data = self.error = None
         self.f_caret = tkfont.Font(family="Segoe MDL2 Assets", size=7)
         self.tips = []
 
@@ -556,7 +560,7 @@ class App:
         self.body = tk.Frame(self.inner, bg=BG)
         self.body.pack(fill="x")
 
-        self.data, self.sig, self.error = None, None, None
+        self.sig = None
         self.panel = None
         self.clock = None          # (bar canvas, minutes label, pill label) of the holder, updated every poll
         self.nudge, self.nudge_note, self.nbtn, self.nhover = None, None, None, False
@@ -585,8 +589,21 @@ class App:
         close.pack(side="right", fill="y")
         self.pin = tk.Label(bar, font=self.f_icon, bg=BAR_BG, padx=self.px(6), cursor="hand2")
         self.pin.pack(side="right", fill="y")
+        self.pause_error = None
+        self.pause_btn = tk.Frame(bar, bg=BAR_BG, cursor="hand2")
+        self.pause_btn.pack(side="right", fill="y", padx=(0, self.px(4)))
+        self.pause_icon = tk.Label(self.pause_btn, font=self.f_icon, bg=BAR_BG, cursor="hand2")
+        self.pause_icon.pack(side="left")
+        self.pause_word = tk.Label(self.pause_btn, font=self.f_small, bg=BAR_BG, padx=self.px(3), cursor="hand2")
+        self.pause_word.pack(side="left")
+        for w in (self.pause_btn, self.pause_icon, self.pause_word):
+            w.bind("<Button-1>", self.pause_click)
+            w.bind("<Enter>", lambda _e: self.paint_pause(True))
+            w.bind("<Leave>", lambda _e: self.paint_pause())
+        self.pause_tip = Tip(self, (self.pause_btn, self.pause_icon, self.pause_word), self.pause_text)
+        self.paint_pause()
         self.paint_pin()
-        room = self.W - self.px(90)
+        room = self.W - self.px(165)
         title = tk.Label(bar, text=elide("Editor queue  ·  " + NAME, self.f_small, room), font=self.f_small, bg=BAR_BG,
                          fg=MUTED)
         title.pack(side="left")
@@ -659,7 +676,7 @@ class App:
 
     # ---- the queue ----
 
-    def poll(self):
+    def read_queue(self):
         try:
             with open(QUEUE, encoding="utf-8-sig") as f:
                 self.data, self.error = json.load(f), None
@@ -667,12 +684,15 @@ class App:
             self.data, self.error = {"holder": None, "line": []}, None
         except Exception:
             self.error = "cannot read queue.json"
+
+    def poll(self):
+        self.read_queue()
         self.read_nudge()
         self.srows = self.sessions.rows
         try:
             shown = [(r["title"], r["state"], r["detail"], hhmm(r["act"]) if r["state"] == "done" else "")
                      for r in self.srows]
-            sig = json.dumps([self.data, self.error, shown, int(time.time() // 60)], sort_keys=True)
+            sig = json.dumps([self.data, self.error, shown, int(time.time() // 60), self.pause_state()], sort_keys=True)
             if sig != self.sig:
                 self.sig = sig
                 self.rebuild()
@@ -685,7 +705,8 @@ class App:
     def rebuild(self):
         for t in self.tips:
             t.leave(None)
-        self.tips = []
+        self.tips = [self.pause_tip]           # the title bar stays when the body is drawn again
+        self.paint_pause()
         for w in self.body.winfo_children():
             w.destroy()
         self.clock = None
@@ -695,6 +716,7 @@ class App:
         self.by_title = {}
         for r in self.srows:                                # newest first: of two sessions with one title, the newest
             self.by_title.setdefault(r["title"], r)
+        self.build_pause()
         self.build_holder(q.get("holder"), bool(line))
         self.waits = co.estimates(q, mins_since)
         details = []
@@ -702,9 +724,9 @@ class App:
             label = "%s | %s" % (co.mode(h).title(), h["name"])
             if h is not q["holder"]:
                 label += " - " + (h.get("plain") or h["what"])
-            details.append(" | ".join([label, *co.warnings(h, mins_since)]))
+            details.append(" | ".join([label, *co.warnings(q, h, mins_since)]))
         for e in line:
-            details.extend(e["name"] + " | " + w for w in co.warnings(e, mins_since))
+            details.extend(e["name"] + " | " + w for w in co.warnings(q, e, mins_since))
         if details:
             summary = "\n".join(elide(item, self.f_small, self.W-self.px(30)) for item in details[:4])
             if len(details) > 4:
@@ -736,6 +758,7 @@ class App:
         self.build_section("Continuing", cont, MAX_CONT)
         self.build_section("Done", done, MAX_DONE)
         self.build_credit()
+        self.update_clock()                                 # a click draws at once, not on the next poll
         self.root.update_idletasks()
         self.root.geometry("%dx%d" % (self.W, self.inner.winfo_reqheight() + 2))
 
@@ -749,6 +772,74 @@ class App:
             credit.bind("<Button-1>", lambda _e: webbrowser.open(MADE_BY_LINK))
             credit.bind("<Enter>", lambda _e: credit.configure(fg=TEXT))
             credit.bind("<Leave>", lambda _e: credit.configure(fg=MUTED))
+
+    # ---- the Pause button ----
+
+    def pause_state(self):
+        """[minutes, holder, "told" | "waiting" | "unseen" | ""] of a pause, or None. The holder is the session that
+        has the editor; a worker job on a copy goes on in a pause."""
+        q = self.data or {}
+        p = q.get("paused")
+        if not p:
+            return None
+        minutes = mins_since(p["at"])
+        h = next((h for h in co.active(q) if co.on_hold(q, h)), None)
+        if not h:
+            return [int(minutes), "", ""]
+        return [int(minutes), h["name"],
+                "told" if co.told(q, h) else "waiting" if minutes * 60 < NOT_SEEN_S else "unseen"]
+
+    def build_pause(self):
+        state = self.pause_state()
+        if not state:
+            return
+        minutes, name, news = state
+        box = tk.Frame(self.body, bg=AMBER_BG, padx=self.px(12), pady=self.px(8))
+        box.pack(fill="x")
+        clear = news in ("", "told")
+        head = EDITOR[:1].upper() + EDITOR[1:] + " is yours." if clear else "Pausing…" if news == "waiting" else "Not confirmed yet"
+        tk.Label(box, text="%s  ·  paused %d min" % (head, minutes), font=self.f_bold, bg=AMBER_BG, fg=AMBER_TEXT,
+                 anchor="w").pack(fill="x")
+        text = {"": "No session has the editor. Nobody takes a turn until you press Resume.",
+                "told": "%s knows and waits. The call it had already started can still finish.",
+                "waiting": "Telling %s to stop.",
+                "unseen": "%s has not read the note yet. It gets the note at its next check. To be sure, message it "
+                          "in the app."}[news]
+        tk.Label(box, text=text % name if name else text, font=self.f_small, bg=AMBER_BG, fg=TEXT, anchor="w",
+                 justify="left", wraplength=self.W - 2 - self.px(24)).pack(fill="x")
+
+    def paint_pause(self, hot=False):
+        on = bool((self.data or {}).get("paused"))
+        word = "Resume" if on else "Pause"
+        if self.pause_error:
+            word += " failed"
+        colour = TEXT if hot else AMBER_TEXT if on or self.pause_error else SECOND
+        self.pause_icon.configure(text=ICON_PLAY if on else ICON_PAUSE, fg=colour)
+        self.pause_word.configure(text=word, fg=colour)
+
+    def pause_text(self):
+        if self.pause_error:
+            return "It did not work. Click to try again.\n" + self.pause_error
+        if (self.data or {}).get("paused"):
+            return "Give the editor back. The session that had it goes on, and the line moves again."
+        return ("Keep the editor for yourself. Sessions keep their turns and places, and do other work until you press "
+                "Resume. A game that runs now is not stopped.")
+
+    def pause_click(self, _e=None):
+        self.pause_error = self.run_queue("resume" if (self.data or {}).get("paused") else "pause")
+        self.read_queue()
+        self.sig = None                                     # the next poll draws all of it
+        self.root.after_idle(self.rebuild)
+
+    def run_queue(self, command):
+        """Run one owner command of editorq.py. Returns None, or what went wrong."""
+        try:
+            r = subprocess.run([sys.executable, EDITORQ, command], capture_output=True, text=True, timeout=30,
+                               creationflags=0x08000000)              # CREATE_NO_WINDOW
+            if r.returncode != 0:
+                return (r.stderr or r.stdout or "").strip() or "editorq.py %s failed" % command
+        except Exception as ex:
+            return "editorq.py %s failed: %s" % (command, ex)
 
     def build_coordination(self, q):
         view = self.activity = coordination_view(q)
@@ -1018,6 +1109,8 @@ class App:
         if not h:
             pill.configure(text="Free", bg=TRACK, fg=SECOND)
             text = "the first in line takes it" if waiting else EDITOR + " is free"
+            if (self.data or {}).get("paused"):
+                text = "nobody has the editor"
             tk.Label(top, text=text, font=self.f_body, bg=BG, fg=SECOND, anchor="w").pack(side="left", fill="x")
             return
         room = self.W - 2 - self.px(24) - (self.f_small.measure("Over time") + self.px(14)) - self.px(8)
@@ -1104,14 +1197,7 @@ class App:
     def nudge_click(self, _e=None):
         if not self.nudge_state()[3]:
             return
-        self.nudge_note = None
-        try:
-            r = subprocess.run([sys.executable, EDITORQ, "nudge"], capture_output=True, text=True, timeout=15,
-                               creationflags=0x08000000)              # CREATE_NO_WINDOW
-            if r.returncode != 0:
-                self.nudge_note = (r.stderr or r.stdout or "").strip() or "editorq.py nudge failed"
-        except Exception as ex:
-            self.nudge_note = "editorq.py nudge failed: %s" % ex
+        self.nudge_note = self.run_queue("nudge")
         self.read_nudge()
         self.paint_nudge()
 
@@ -1120,10 +1206,10 @@ class App:
             return
         bar, mins, pill, h = self.clock
         asked = max(1, int(h.get("minutes", 1)))
-        used = mins_since(h.get("since", ""))
-        over = used > asked
-        pill.configure(text="Over time" if over else "Now", bg=AMBER_BG if over else GREEN_BG,
-                       fg=AMBER_TEXT if over else GREEN_TEXT)
+        used = co.used(self.data, h, mins_since)
+        over, hold = used > asked, co.on_hold(self.data, h)
+        pill.configure(text="Paused" if hold else "Over time" if over else "Now",
+                       bg=AMBER_BG if over or hold else GREEN_BG, fg=AMBER_TEXT if over or hold else GREEN_TEXT)
         mins.configure(text="%.0f of %d min" % (used, asked), fg=AMBER_TEXT if over else MUTED)
         w = self.W - 2 - self.px(24)          # the bar's width; fixed, so it is right before the window shows
         bar.delete("all")

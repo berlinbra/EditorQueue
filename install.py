@@ -33,6 +33,7 @@ the shared files: {shared}.
   Continue only after YOUR TURN. Use `--worker` for a heavy job on a separate copy, and no flag for a quiet machine.
 - Then run `doing NAME "<one short plain line>"`, and run `watch NAME` in the background.
 - Run `check NAME` before each batch of editor work and after each interruption. Stop if it fails.
+- On PAUSED, the owner uses the editor: do not touch it or the shared files until RESUMED. Do other work. Keep your turn.
 - Run `done NAME "<handoff note>"` as soon as the work is done, before you wait for the user, and before the session ends.
 - Never stop another session's running game. Never edit `queue.json` by hand.
 - Reading files needs no turn. While you wait, do other work that needs no turn.

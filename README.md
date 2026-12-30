@@ -12,6 +12,8 @@ the editor, who waits, and which session needs you.
 - **Two lanes.** A heavy job on a separate copy can run beside the session that holds the editor.
 - **Teamwork.** Sessions can share one test run, send short messages and warn each other about the same file.
 - **Nudge.** One click asks the session that holds the editor to hand it back if it is done.
+- **Pause.** One click keeps the editor for you. Sessions stop using it, keep their places and do other work until you
+  press Resume. The window tells you when the session that had the editor knows.
 - **Worktrees.** Sessions in linked Git worktrees use the same line. A project without Git works too.
 
 ## Engines
