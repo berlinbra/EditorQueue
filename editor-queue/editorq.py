@@ -12,6 +12,8 @@ Run it as: python .editor-queue/editorq.py COMMAND
                                               or prints a message or a NUDGE for you
     done NAME ["HANDOFF NOTE"]                give the turn back
     leave NAME                                leave the line before your turn
+    reattach NAME [WAIT_SECONDS]              your acquire died: wait on in your own place
+    restore                                   queue.json is damaged: put the last good copy back
 
     offer NAME TEXT|off                       share your run with others
     request NAME HOST TEXT                    ask to join an offered run
@@ -31,14 +33,22 @@ Run it as: python .editor-queue/editorq.py COMMAND
 
 Use a unique name for each session. Python 3.9 or newer, standard library only.
 """
-import hashlib, json, os, sys, tempfile, time, uuid
+import glob, hashlib, json, os, random, sys, tempfile, time, uuid
 from pathlib import Path
 import coordination as co
 from project import EDITOR, ENGINE, FOLDER, HERE, ROOT, SHARED
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 QUEUE = os.path.join(HERE, "queue.json")
 LOG = os.path.join(HERE, "log.jsonl")
+GOOD = os.path.join(HERE, "queue.good.json")     # the last state that was written whole, for `restore`
 LOCK = os.path.join(HERE, ".lock")
+OSLOCK = os.path.join(HERE, ".lock.os")
+OLD_LOCK_SECONDS = 30    # a lock file of a client from before OSLOCK counts as left behind after this time
+LOCK_WAIT = 45           # longer than that, so a left-behind lock never ends a waiting command
 NUDGE = os.path.join(HERE, "nudge.json")
 WATCH_HOURS = 4
 PLAIN_MAX = 200      # a guard against a whole paragraph; the window wraps a normal sentence
@@ -130,46 +140,212 @@ def now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+class Unavailable(SystemExit):
+    """The queue cannot be read or locked now. Commands end with this message. acquire and watch wait and try again."""
+
+
+class Patience:
+    """`with Patience():` around one round of a waiting command: a queue that cannot be read or locked costs that round,
+    not the command, and with it the place in line."""
+    told = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, trace):
+        if kind is None and self.told:
+            self.told = False
+            print("The queue works again. Your command goes on.", flush=True)
+        if not isinstance(error, Unavailable):
+            return False
+        if not self.told:
+            self.told = True
+            print("QUEUE TROUBLE - %s\nThis command keeps trying. Until it reports that the queue works again, do not start "
+                  "new work in %s." % (error, TOUCH), flush=True)
+        time.sleep(1)
+        return True
+
+
+_held = []      # the open handles of the lock that this process holds
+
+
+def take_system_lock(handle):
+    """Lock the open file for this process. False while another process has it."""
+    try:
+        if os.name == "nt":
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (BlockingIOError, PermissionError):
+        return False
+
+
 def lock():
-    for _ in range(100):
+    """Take the queue lock. The operating system holds it (OSLOCK) and frees it when the process ends, killed or not, so
+    the lock of a living client is never taken away, however slow that client is. LOCK is the older sign that clients from
+    before OSLOCK look at. It names its owner. Windows refuses to delete it while the owner has it open. Linux and macOS do
+    not, so there a client from before OSLOCK can still take the sign of an owner that is silent for 30 seconds."""
+    deadline = time.monotonic() + LOCK_WAIT
+    system = os.open(OSLOCK, os.O_CREAT | os.O_RDWR)
+    try:
+        while not take_system_lock(system):
+            wait_for_lock(deadline)
+        while True:
+            sign = claim_sign()
+            if sign is not None:
+                break
+            wait_for_lock(deadline)
+    except BaseException:
+        os.close(system)
+        raise
+    _held[:] = [system, sign]
+
+
+def wait_for_lock(deadline):
+    if time.monotonic() > deadline:
         try:
-            os.close(os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            return
-        except (FileExistsError, PermissionError):      # Windows denies access while the old lock file goes away
-            try:
-                if time.time() - os.path.getmtime(LOCK) > 30:
-                    os.remove(LOCK)
-            except (FileNotFoundError, PermissionError):
-                pass      # the other call released it
-            time.sleep(0.2)
-    raise SystemExit("the queue is locked; try again")
+            with open(LOCK, encoding="utf-8") as f:
+                owner = f.read() or "an older client"
+        except (OSError, ValueError):
+            owner = "unknown"
+        raise Unavailable("the queue is locked (owner: %s); try again" % owner)
+    time.sleep(random.uniform(0.02, 0.1))
+
+
+def is_sign(handle):
+    """Is the open file still the one that LOCK names? Only an older client on Linux or macOS can change that."""
+    try:
+        return os.name == "nt" or os.path.samestat(os.fstat(handle), os.stat(LOCK))
+    except FileNotFoundError:
+        return False
+
+
+def claim_sign():
+    """Make LOCK ours and return its open handle, or None while an older client has it. Only called with OSLOCK held, so
+    a sign with a name in it is a leftover of a killed client. An empty one is from an older client: its age decides."""
+    def left_behind(info):
+        return info.st_size > 0 or time.time() - info.st_mtime > OLD_LOCK_SECONDS
+
+    try:
+        try:
+            sign = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        except FileExistsError:
+            if not left_behind(os.stat(LOCK)):
+                return None
+            sign = os.open(LOCK, os.O_RDWR)         # it can be another file by now: look again, at this one
+            if not left_behind(os.fstat(sign)):
+                os.close(sign)
+                return None
+    except (FileNotFoundError, PermissionError):    # released, or being deleted, at this moment
+        return None
+    owner = ("pid %d since %s" % (os.getpid(), now())).encode()
+    os.write(sign, owner)
+    os.ftruncate(sign, len(owner))
+    if not is_sign(sign):
+        os.close(sign)
+        return None
+    return sign
 
 
 def unlock():
+    """Release the lock if this process holds it. Never touches the lock of another process."""
+    if not _held:
+        return
+    system, sign = _held
+    _held.clear()
     try:
-        os.remove(LOCK)
+        try:
+            if not is_sign(sign):
+                return
+            os.utime(LOCK)      # fresh, so no older client removes it in the moment between close and remove
+        finally:
+            os.close(sign)
+        for _ in range(20):
+            try:
+                os.remove(LOCK)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:     # somebody looks at it; if it stays, the next owner sees a leftover
+                time.sleep(0.01)
+    finally:
+        os.close(system)
+
+
+def read_queue():
+    try:
+        with open(QUEUE, encoding="utf-8") as f:
+            return json.load(f)
     except FileNotFoundError:
-        pass
+        if os.path.exists(GOOD):
+            raise               # there was a queue: a missing file is damage, not an empty line
+        return {"holder": None, "line": []}
 
 
 def load():
-    if not os.path.exists(QUEUE):
-        return {"holder": None, "line": []}
-    with open(QUEUE, encoding="utf-8") as f:
-        return json.load(f)
+    for _ in range(30):
+        try:
+            return read_queue()
+        except (OSError, ValueError) as error:
+            problem = error
+        time.sleep(0.1)
+    raise Unavailable("queue.json cannot be read (%s). Places in line are kept. If this stays, run: editorq.py restore" % problem)
 
 
 def write_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1)
-    for _ in range(50):          # Windows refuses the swap while a reader (the window, a watch) has the file open
+    """Replace a file in one step. Every writer has its own temporary file. Call it with the lock held."""
+    for left in glob.glob(glob.escape(path) + ".*.tmp"):        # of killed clients
         try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05)
-    os.replace(tmp, path)
+            os.remove(left)
+        except OSError:
+            pass
+    tmp = "%s.%d-%s.tmp" % (path, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        for _ in range(100):     # Windows refuses the swap while a reader (the window, a watch) has the file open
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        else:
+            raise Unavailable("%s is in use and cannot be written; try again" % os.path.basename(path))
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    if path == QUEUE:
+        try:
+            write_json(GOOD, data)
+        except (OSError, Unavailable):
+            pass                # the queue itself is written; only its copy is older now
+
+
+def restore():
+    """Put the last good copy back when queue.json is damaged. Never touches a readable queue."""
+    lock()
+    try:
+        try:
+            read_queue()
+            raise SystemExit("queue.json is readable. Nothing restored.")
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(GOOD, encoding="utf-8") as f:
+                q = json.load(f)
+        except (OSError, ValueError) as error:
+            raise SystemExit("No good copy to restore (%s). Stay outside %s and tell the owner." % (error, TOUCH))
+        saved = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(GOOD)))
+        if os.path.exists(QUEUE):
+            os.replace(QUEUE, os.path.join(HERE, time.strftime("queue.damaged-%Y%m%d-%H%M%S.json")))
+        save(q, "restore", saved=saved)
+        print("Restored the queue as it was at %s. Later changes are lost: check your own place or turn." % saved)
+        show(q)
+    finally:
+        unlock()
 
 
 def log_line(op, **kw):
@@ -310,38 +486,40 @@ def watch(name):
     updates = InstructionNotice(name)
     hints = set()
     next_pulse = 0
+    patience = Patience()
     while time.monotonic() - start < WATCH_HOURS * 3600:
-        q = load()
-        h = co.held(q, name)
-        if not h or h["since"] != since or h.get("turn") != turn:
-            print("Watch ended. Your reservation is over.")
-            return
-        updates.poll(background=True)
-        suggest(q, name, hints)
-        if turn and (time.monotonic() >= next_pulse or q.get("sequence", 0) > h.get("seen", 0)):
-            notices = monitor(name, turn)
-            next_pulse = time.monotonic() + 60
-            if notices:
-                for m in notices:
-                    print(co.display(m))
-                print("Restart watch if still holding. Messages never grant permission.")
+        with patience:
+            q = load()
+            h = co.held(q, name)
+            if not h or h["since"] != since or h.get("turn") != turn:
+                print("Watch ended. Your reservation is over.")
                 return
-        time.sleep(1)
-        n = load_nudge()
-        if same_turn(n, h) and not n.get("delivered"):
-            lock()
-            try:
-                n = load_nudge()
-                if not (same_turn(n, h) and not n.get("delivered")):
-                    continue
-                n["delivered"] = now()
-                write_json(NUDGE, n)
-                log_line("nudge-delivered", name=name)
-            finally:
-                unlock()
-            print("NUDGE - please check progress. Leave other sessions' Play alone. "
-                  "Release if finished, otherwise restart watch.")
-            return
+            updates.poll(background=True)
+            suggest(q, name, hints)
+            if turn and (time.monotonic() >= next_pulse or q.get("sequence", 0) > h.get("seen", 0)):
+                notices = monitor(name, turn)
+                next_pulse = time.monotonic() + 60
+                if notices:
+                    for m in notices:
+                        print(co.display(m))
+                    print("Restart watch if still holding. Messages never grant permission.")
+                    return
+            time.sleep(1)
+            n = load_nudge()
+            if same_turn(n, h) and not n.get("delivered"):
+                lock()
+                try:
+                    n = load_nudge()
+                    if not (same_turn(n, h) and not n.get("delivered")):
+                        continue
+                    n["delivered"] = now()
+                    write_json(NUDGE, n)
+                    log_line("nudge-delivered", name=name)
+                finally:
+                    unlock()
+                print("NUDGE - please check progress. Leave other sessions' Play alone. "
+                      "Release if finished, otherwise restart watch.")
+                return
     print("watch ended after %d hours; start it again in the background if you still hold the editor" % WATCH_HOURS)
 
 
@@ -350,9 +528,57 @@ def acquire(name, minutes, what, seconds, mode="exclusive"):
     if minutes <= 0 or seconds <= 0 or not what.strip():
         raise SystemExit("Give positive minutes, a nonempty task and positive wait seconds.")
     ticket = uuid.uuid4().hex
-    deadline = time.monotonic() + seconds
     try:
         main(["join", name, str(minutes), what], ticket, mode)
+    except BaseException:
+        drop(name, ticket)
+        raise
+    wait_for_turn(name, ticket, seconds, mode)
+
+
+def reattach(name, seconds):
+    """Wait on in a place in line whose acquire died. The place gets a new ticket, so an old process that still runs ends
+    by itself and cannot take the turn or remove the place."""
+    if seconds <= 0:
+        raise SystemExit("Give positive wait seconds.")
+    ticket = uuid.uuid4().hex
+    lock()
+    try:
+        q = load()
+        entry = next((e for e in q["line"] if e["name"] == name), None)
+        if co.held(q, name):
+            raise SystemExit("%s already has its turn. Run check, then start watch." % name)
+        if not entry:
+            raise SystemExit("%s is not in line. Use acquire." % name)
+        if entry.get("session") and entry["session"] != session_id():
+            raise SystemExit("That place belongs to another session.")
+        if not entry.get("ticket"):
+            raise SystemExit("That place was joined by hand. Use show and take.")
+        entry.update(ticket=ticket, pulse=now())
+        save(q, "reattach", name=name)
+        print("Back at place %d." % (q["line"].index(entry) + 1), flush=True)
+    finally:
+        unlock()
+    wait_for_turn(name, ticket, seconds, co.mode(entry))
+
+
+def drop(name, ticket):
+    """Remove only this request. Never clear a holder."""
+    lock()
+    try:
+        q = load()
+        for i, e in enumerate(q["line"]):
+            if e.get("ticket") == ticket:
+                q["line"].pop(i)
+                save(q, "leave", name=name, reason="wait ended")
+                break
+    finally:
+        unlock()
+
+
+def wait_for_turn(name, ticket, seconds, mode):
+    deadline = time.monotonic() + seconds
+    try:
         updates = InstructionNotice(name)
         seen = 0
         offers = set()
@@ -361,61 +587,53 @@ def acquire(name, minutes, what, seconds, mode="exclusive"):
         next_ping = time.monotonic() + 60
         paused = False
         sys.stdout.flush()
+        patience = Patience()
         while time.monotonic() < deadline:
-            q = load()
-            hold = co.on_hold(q, dict(mode=mode))
-            loop_start = time.monotonic()
-            if hold != paused:
-                paused = hold
-                print("PAUSED by the owner. Your place is kept. Do other work that does not touch " + TOUCH + "."
-                      if hold else "RESUMED by the owner. The line moves again.", flush=True)
-            if not any(e.get("ticket") == ticket for e in q["line"]):
-                raise SystemExit("This request is no longer queued. Check show before retrying.")
-            updates.poll()
-            suggest(q, name, hints)
-            if time.monotonic() >= next_ping:
-                lock()
-                try:
-                    q = load()
-                    for entry in q["line"]:
-                        if entry.get("ticket") == ticket:
-                            entry["pulse"] = now()
-                            write_json(QUEUE, q)
-                            break
-                finally:
-                    unlock()
-                next_ping = time.monotonic() + 60
-            for m in co.inbox(q, name, seen):
-                print(co.display(m), flush=True)
-            seen = q.get("sequence", 0)
-            current = {(h["name"], h["offer"]) for h in co.active(q) if h.get("offer")}
-            for host, offer in current - offers:
-                print("OFFER from %s: %s" % (host, offer), flush=True)
-            offers = current
-            if co.eligible(q, ticket):
-                if main(["take", name], ticket):
-                    return
-            elif not wait_hint_shown:
-                wait_hint_shown = True
-                print("Waiting for shared access. Continue useful independent work in scope if available. "
-                      "Monitor this command: it takes the turn automatically. If you cannot switch "
-                      "promptly, defer acquiring until ready.", flush=True)
-            time.sleep(2 if paused else min(2, max(0, deadline - time.monotonic())))
-            if paused:                              # a pause does not use up the time that this request may wait
-                deadline += time.monotonic() - loop_start
+            with patience:
+                q = load()
+                hold = co.on_hold(q, dict(mode=mode))
+                loop_start = time.monotonic()
+                if hold != paused:
+                    paused = hold
+                    print("PAUSED by the owner. Your place is kept. Do other work that does not touch " + TOUCH + "."
+                          if hold else "RESUMED by the owner. The line moves again.", flush=True)
+                if not any(e.get("ticket") == ticket for e in q["line"]):
+                    raise SystemExit("This request is no longer queued. Check show before retrying.")
+                updates.poll()
+                suggest(q, name, hints)
+                if time.monotonic() >= next_ping:
+                    lock()
+                    try:
+                        q = load()
+                        for entry in q["line"]:
+                            if entry.get("ticket") == ticket:
+                                entry["pulse"] = now()
+                                write_json(QUEUE, q)
+                                break
+                    finally:
+                        unlock()
+                    next_ping = time.monotonic() + 60
+                for m in co.inbox(q, name, seen):
+                    print(co.display(m), flush=True)
+                seen = q.get("sequence", 0)
+                current = {(h["name"], h["offer"]) for h in co.active(q) if h.get("offer")}
+                for host, offer in current - offers:
+                    print("OFFER from %s: %s" % (host, offer), flush=True)
+                offers = current
+                if co.eligible(q, ticket):
+                    if main(["take", name], ticket):
+                        return
+                elif not wait_hint_shown:
+                    wait_hint_shown = True
+                    print("Waiting for shared access. Continue useful independent work in scope if available. "
+                          "Monitor this command: it takes the turn automatically. If you cannot switch "
+                          "promptly, defer acquiring until ready.", flush=True)
+                time.sleep(2 if paused else min(2, max(0, deadline - time.monotonic())))
+                if paused:                              # a pause does not use up the time that this request may wait
+                    deadline += time.monotonic() - loop_start
         raise SystemExit("Timed out waiting. No editor permission.")
     except BaseException:
-        # On timeout or Ctrl+C remove only this request. Never clear a holder.
-        lock()
-        try:
-            q = load()
-            for i, e in enumerate(q["line"]):
-                if e.get("ticket") == ticket:
-                    q["line"].pop(i)
-                    save(q, "leave", name=name, reason="wait ended")
-                    break
-        finally:
-            unlock()
+        drop(name, ticket)      # on timeout or Ctrl+C
         raise
 
 
@@ -439,6 +657,9 @@ def main(a, ticket=None, mode="exclusive"):
     if a[0] in ("pause", "resume"):
         pause(a[0] == "pause")
         return
+    if a[0] == "restore":
+        restore()
+        return
     if a[0] == "watch":
         if len(a) < 2 or not a[1]:
             raise SystemExit("give your session name")
@@ -460,6 +681,10 @@ def main(a, ticket=None, mode="exclusive"):
         if len(a) not in (4, 5) or not a[2].isdecimal() or (len(a) == 5 and not a[4].isdecimal()):
             raise SystemExit('acquire "<unique session name>" <minutes> "<task>" [wait_seconds]')
         return acquire(name, int(a[2]), a[3], int(a[4]) if len(a) == 5 else 1800, mode)
+    if cmd == "reattach":
+        if len(a) not in (2, 3) or (len(a) == 3 and not a[2].isdecimal()):
+            raise SystemExit('reattach "<unique session name>" [wait_seconds]')
+        return reattach(name, int(a[2]) if len(a) == 3 else 1800)
     if cmd == "check":
         q = load()
         holder = co.held(q, name)
@@ -601,5 +826,5 @@ if __name__ == "__main__":
         main(args)
         # Print after the normal result, outside the lock. Long-running commands
         # poll inside their loops. Never change Nudge or owner control output.
-        if command not in ("watch", "acquire", "nudge", "pause", "resume", "skip", "owner", "-h", "--help"):
+        if command not in ("watch", "acquire", "reattach", "nudge", "pause", "resume", "skip", "owner", "-h", "--help"):
             InstructionNotice(args[1] if len(args) > 1 else "").poll()

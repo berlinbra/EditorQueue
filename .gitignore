@@ -1,7 +1,10 @@
 __pycache__/
 *.tmp
 .lock
+.lock.os
 /editor-queue/config.json
 /editor-queue/queue.json
+/editor-queue/queue.good.json
+/editor-queue/queue.damaged-*.json
 /editor-queue/nudge.json
 /editor-queue/log.jsonl

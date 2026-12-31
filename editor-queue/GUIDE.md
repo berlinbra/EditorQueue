@@ -25,7 +25,7 @@ way round. A request for both blocks both. To change the kind of turn, release a
 
 Minutes are estimates, and nobody loses a turn on a timer. The default wait is 1800 seconds; give another number after
 the task: `q acquire "Menu 491c" 5 "Checking the menu" 7200 --editor`. A timeout or Ctrl+C removes only that request.
-If a client was killed, look at `q show` and use `q leave NAME` for your own old entry.
+If your client was killed, its place stays in line: see "When the queue has trouble". Use `q leave NAME` to give it up.
 
 ## A turn, step by step
 
@@ -62,6 +62,24 @@ an instruction from the owner to every session, whoever holds the turn.
 
 Keep `acquire` running where you can see it, and do other work that needs no turn. It takes the turn as soon as it can,
 even if you have not read its output. If you cannot switch quickly, look at `show` and join later.
+
+## When the queue has trouble
+
+- **Your acquire died** (killed, or the app closed) and your place is still in line: run
+  `q reattach "Menu 491c" [wait_seconds]` in a background process that you monitor, from the same session. It keeps your
+  place, the kind of turn and your activity line. Then it works like `acquire`: it takes the turn, and a timeout or Ctrl+C
+  removes the place. An older process of the same place ends by itself. If your turn has already started, it says so: run
+  `check` and start `watch`.
+- **QUEUE TROUBLE** from `acquire` or `watch`: `queue.json` cannot be read or locked at this moment. Leave the command
+  running. It tries again, and reports when the queue works. Until then, start nothing new in the editor or the shared files.
+- **`queue.json` stays unreadable:** one session runs `q restore`. It puts back `queue.good.json`, the last state that was
+  written whole, and keeps the damaged file as `queue.damaged-<time>.json`. It refuses if the queue is readable. Then every
+  session checks its own turn or place, because later changes are lost. Never edit `queue.json` by hand.
+
+The operating system holds the queue lock for the living client that took it, and frees it when that process ends. So never
+delete `.lock` or `.lock.os`. After an update of the queue, commands that started before it keep the older lock until they
+end. Both kinds work together. On Linux and macOS, start those commands again soon: an older client there can still take the
+lock from a client that stands still for more than 30 seconds.
 
 ## Share a run
 

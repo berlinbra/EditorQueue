@@ -20,7 +20,7 @@ sys.path.insert(0, str(SOURCE))
 from project import ENGINES, FOLDER, detect, load
 
 FILES = ("editorq.py", "coordination.py", "project.py", "queue_widget.pyw", "GUIDE.md")
-IGNORE = "queue.json\nnudge.json\nlog.jsonl\n.lock\n*.tmp\n__pycache__/\n"
+IGNORE = "queue.json\nqueue.good.json\nqueue.damaged-*.json\nnudge.json\nlog.jsonl\n.lock\n.lock.os\n*.tmp\n__pycache__/\n"
 START, END = "<!-- editor-queue:start -->", "<!-- editor-queue:end -->"
 RULES = """{start}
 ## Shared editor queue ({label})

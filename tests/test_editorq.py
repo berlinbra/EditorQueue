@@ -343,6 +343,68 @@ class QueueTests(unittest.TestCase):
         self.assertNotIn("paused", q)
         self.assertEqual([m["text"] for m in co.inbox(q, "host")], ["stop", "go"])
 
+    def wait_for(self, ready):
+        for _ in range(200):
+            try:
+                if ready(self.data()):
+                    return
+            except ValueError:
+                pass
+            time.sleep(.05)
+        self.fail("the queue did not get there")
+
+    def test_acquire_and_watch_survive_an_unreadable_queue(self):
+        self.take("host", "editor")
+        watch = self.start("watch", "host")
+        waiter = self.start("acquire", "next", "5", "test", "60")
+        self.wait_for(lambda q: q["line"] and q["holder"].get("pulse"))
+        queue = self.dir / "queue.json"
+        whole = queue.read_text()
+        queue.write_text(whole[:200] + whole[:300])
+        self.assertIn("restore", self.call("check", "host", ok=False))      # reads for 3 seconds before it gives up
+        time.sleep(2)
+        self.assertIsNone(watch.poll())
+        self.assertIsNone(waiter.poll())
+        self.assertIn("Restored", self.call("restore"))
+        self.assertEqual(self.data(), json.loads(whole))
+        self.assertEqual(len(list(self.dir.glob("queue.damaged-*.json"))), 1)
+        self.assertIn("Nothing restored", self.call("restore", ok=False))
+        self.call("check", "host")
+        time.sleep(2)
+        self.call("done", "host")
+        self.assertIn("reservation is over", watch.communicate(timeout=6)[0])
+        text = waiter.communicate(timeout=6)[0]
+        self.assertEqual([text.count(w) for w in ("QUEUE TROUBLE", "The queue works again", "YOUR TURN")], [1, 1, 1])
+        self.call("done", "next")
+
+    def test_reattach_keeps_the_place(self):
+        self.env["CODEX_THREAD_ID"] = "mine"
+        self.take("host", "editor")
+        first = self.start("acquire", "first", "5", "test", "60", "--editor")
+        self.wait_for(lambda q: len(q["line"]) == 1)
+        second = self.start("acquire", "second", "5", "test", "60")
+        self.wait_for(lambda q: len(q["line"]) == 2)
+        first.kill()
+        first.wait()
+        self.call("reattach", "host", ok=False)
+        self.call("reattach", "nobody", ok=False)
+        self.env["CODEX_THREAD_ID"] = "other"
+        self.assertIn("another session", self.call("reattach", "first", ok=False))
+        self.env["CODEX_THREAD_ID"] = "mine"
+        again = self.start("reattach", "first", "60")
+        self.assertIn("place 1", again.stdout.readline())
+        third = self.start("reattach", "first", "60")                       # the older process ends, the place stays
+        self.assertIn("place 1", third.stdout.readline())
+        again.communicate(timeout=6)
+        self.assertEqual(again.returncode, 1)
+        self.assertEqual([e["name"] for e in self.data()["line"]], ["first", "second"])
+        self.call("done", "host")
+        self.assertIn("YOUR TURN", third.communicate(timeout=6)[0])
+        self.assertEqual(self.data()["holder"]["mode"], "editor")
+        self.call("done", "first")
+        self.assertIn("YOUR TURN", second.communicate(timeout=6)[0])
+        self.call("done", "second")
+
 
 if __name__ == "__main__":
     unittest.main()
